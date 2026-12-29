@@ -19,7 +19,14 @@ let escape_html value =
   Buffer.contents buffer
 
 let csv_cell value =
-  let escaped = String.concat "\"\"" (String.split_on_char '"' value) in
+  let neutralized =
+    if String.length value > 0 then
+      match value.[0] with
+      | '=' | '+' | '-' | '@' | '\t' | '\r' -> "'" ^ value
+      | _ -> value
+    else value
+  in
+  let escaped = String.concat "\"\"" (String.split_on_char '"' neutralized) in
   "\"" ^ escaped ^ "\""
 
 let render_json ~viewer report =

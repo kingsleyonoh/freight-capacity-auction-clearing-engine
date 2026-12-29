@@ -25,9 +25,13 @@ data/
 # Environment and secrets
 .env
 .env.*
+.env*
 !.env.example
+**/credentials.json
 *.pem
+**/*.pem
 *.key
+**/*.key
 
 # AI Workflow System (proprietary — do not publish)
 .agent/workflows/

@@ -66,13 +66,41 @@ let issue ~secret ~tenant_id ~user_id ~role ~ttl_seconds =
   let unsigned = header ^ "." ^ payload in
   unsigned ^ "." ^ (Digestif.SHA256.hmac_string ~key:secret unsigned |> Digestif.SHA256.to_hex)
 
+let valid_header encoded_header =
+  try
+    let json = Yojson.Safe.from_string (unbase64 encoded_header) in
+    let open Yojson.Safe.Util in
+    match (member "alg" json, member "typ" json) with
+    | `String "HS256", (`String "JWT" | `Null) -> true
+    | _ -> false
+  with Yojson.Json_error _ | Yojson.Safe.Util.Type_error _ | Exit -> false
+
 let verify ~secret ~token =
-  match String.split_on_char '.' token with
-  | [ header; payload; signature ] when header <> "" && payload <> "" && secure_equal signature (Digestif.SHA256.hmac_string ~key:secret (header ^ "." ^ payload) |> Digestif.SHA256.to_hex) ->
-      (try
-         let json = Yojson.Safe.from_string (unbase64 payload) in
-         let open Yojson.Safe.Util in
-         let claims = { tenant_id = json |> member "tenant_id" |> to_string; user_id = json |> member "user_id" |> to_string; role = json |> member "role" |> to_string; expires_at = json |> member "exp" |> to_float } in
-         if claims.expires_at <= Unix.gettimeofday () then Error "AUTH_TOKEN_EXPIRED" else Ok claims
-       with Yojson.Json_error _ | Yojson.Safe.Util.Type_error _ | Exit -> Error "AUTH_TOKEN_INVALID")
-  | _ -> Error "AUTH_TOKEN_INVALID"
+  if secret = "" || String.length token > 4096 then Error "AUTH_TOKEN_INVALID"
+  else
+    match String.split_on_char '.' token with
+    | [ header; payload; signature ]
+      when header <> "" && payload <> "" && valid_header header
+           && secure_equal signature
+                (Digestif.SHA256.hmac_string ~key:secret (header ^ "." ^ payload)
+                |> Digestif.SHA256.to_hex) ->
+        (try
+           let json = Yojson.Safe.from_string (unbase64 payload) in
+           let open Yojson.Safe.Util in
+           let expires_at = json |> member "exp" |> to_float in
+           let claims =
+             {
+               tenant_id = json |> member "tenant_id" |> to_string;
+               user_id = json |> member "user_id" |> to_string;
+               role = json |> member "role" |> to_string;
+               expires_at;
+             }
+           in
+           if
+             (not (Float.is_finite claims.expires_at))
+             || claims.expires_at <= Unix.gettimeofday ()
+           then Error "AUTH_TOKEN_EXPIRED"
+           else Ok claims
+         with Yojson.Json_error _ | Yojson.Safe.Util.Type_error _ | Exit ->
+           Error "AUTH_TOKEN_INVALID")
+    | _ -> Error "AUTH_TOKEN_INVALID"

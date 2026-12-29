@@ -21,47 +21,77 @@ let float_member name json =
 let list_member name json =
   match json_member name json with `List values -> Some values | _ -> None
 
+let max_loads = 5_000
+let max_bids = 50_000
+
+let valid_job_id value =
+  let length = String.length value in
+  length >= 1 && length <= 128
+  && String.for_all
+       (function 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '-' -> true | _ -> false)
+       value
+
 let parse_input json =
   try
     let policy = json_member "policy" json in
+    let raw_loads = json |> list_member "loads" |> Option.get in
+    let raw_bids = json |> list_member "bids" |> Option.get in
+    if List.length raw_loads > max_loads || List.length raw_bids > max_bids then
+      Error "SOLVER_INPUT_TOO_LARGE"
+    else
     let loads =
-      json |> list_member "loads" |> Option.get
+      raw_loads
       |> List.map (fun value ->
+             let reserve_cents = Option.get (int_member "reserve_cents" value) in
+             if reserve_cents < 0 then raise Exit;
              Model_builder.{
                id = Option.get (string_member "id" value);
-               reserve_cents = Option.get (int_member "reserve_cents" value);
+               reserve_cents;
                equipment = Option.get (string_member "equipment" value);
              })
     in
     let bids =
-      json |> list_member "bids" |> Option.get
+      raw_bids
       |> List.map (fun value ->
+             let amount_cents = Option.get (int_member "amount_cents" value) in
+             let service_score_milli = Option.get (int_member "service_score_milli" value) in
+             let capacity_units = Option.value ~default:1 (int_member "capacity_units" value) in
+             if amount_cents < 0 || service_score_milli < 0 || service_score_milli > 1_000 || capacity_units < 1 then raise Exit;
              Model_builder.{
                id = Option.get (string_member "id" value);
                load_id = Option.get (string_member "load_id" value);
                carrier_id = Option.get (string_member "carrier_id" value);
-               amount_cents = Option.get (int_member "amount_cents" value);
-               service_score_milli = Option.get (int_member "service_score_milli" value);
-               capacity_units = Option.value ~default:1 (int_member "capacity_units" value);
+               amount_cents;
+               service_score_milli;
+               capacity_units;
              })
     in
     let max_risk = Option.get (float_member "max_service_risk" policy) in
     let max_share = Option.get (float_member "max_single_carrier_share" policy) in
     let reserve_behavior = Option.get (string_member "reserve_price_behavior" policy) in
-    Ok (Model_builder.make ~loads ~bids ~policy:Model_builder.{ max_service_risk_milli = int_of_float (max_risk *. 1_000.); max_carrier_share_milli = int_of_float (max_share *. 1_000.); reserve_behavior })
+    if (not (Float.is_finite max_risk)) || max_risk < 0. || max_risk > 1.
+       || (not (Float.is_finite max_share)) || max_share <= 0. || max_share > 1.
+    then Error "SOLVER_INPUT_INVALID"
+    else
+      let load_ids = Hashtbl.create (max 16 (List.length loads)) in
+      List.iter (fun (load : Model_builder.load) -> Hashtbl.replace load_ids load.id ()) loads;
+      if List.exists (fun (bid : Model_builder.bid) -> not (Hashtbl.mem load_ids bid.load_id)) bids then
+        Error "SOLVER_INPUT_INVALID"
+      else
+        Ok (Model_builder.make ~loads ~bids ~policy:Model_builder.{ max_service_risk_milli = int_of_float (max_risk *. 1_000.); max_carrier_share_milli = int_of_float (max_share *. 1_000.); reserve_behavior })
   with _ -> Error "SOLVER_INPUT_INVALID"
 
 let join_ints values = String.concat ", " (List.map string_of_int values)
 
 let dzn_of_model (model : Model_builder.t) =
-  let load_index = List.mapi (fun index (load : Model_builder.load) -> (load.Model_builder.id, index + 1)) model.loads in
-  let carrier_index =
-    model.bids |> List.map (fun bid -> bid.Model_builder.carrier_id) |> List.sort_uniq String.compare
-    |> List.mapi (fun index carrier -> (carrier, index + 1))
-  in
-  let lookup key values = match List.assoc_opt key values with Some value -> value | None -> 1 in
-  let bid_load = List.map (fun bid -> lookup bid.Model_builder.load_id load_index) model.bids in
-  let bid_carrier = List.map (fun bid -> lookup bid.Model_builder.carrier_id carrier_index) model.bids in
+  let load_index = Hashtbl.create (max 16 (List.length model.loads)) in
+  List.iteri (fun index (load : Model_builder.load) -> Hashtbl.replace load_index load.Model_builder.id (index + 1)) model.loads;
+  let carrier_index = Hashtbl.create 64 in
+  model.bids |> List.map (fun bid -> bid.Model_builder.carrier_id) |> List.sort_uniq String.compare
+  |> List.iteri (fun index carrier -> Hashtbl.replace carrier_index carrier (index + 1));
+  let lookup table key = match Hashtbl.find_opt table key with Some value -> value | None -> invalid_arg "missing solver index" in
+  let bid_load = List.map (fun bid -> lookup load_index bid.Model_builder.load_id) model.bids in
+  let bid_carrier = List.map (fun bid -> lookup carrier_index bid.Model_builder.carrier_id) model.bids in
   String.concat "\n"
     [ "load_count = " ^ string_of_int (List.length model.loads) ^ ";";
       "bid_count = " ^ string_of_int (List.length model.bids) ^ ";";
@@ -95,6 +125,9 @@ let model_path () =
 let clear_job job =
   trace job "started";
   match parse_input job.Job_store.input with
+  | Error "SOLVER_INPUT_TOO_LARGE" ->
+      trace job "input_too_large";
+      Job_store.mark_failed job ~error_code:"SOLVER_INPUT_TOO_LARGE" ~error_message:"The immutable clearing input exceeds configured model bounds."
   | Error _ -> trace job "invalid_input"; Job_store.mark_failed job ~error_code:"SOLVER_INPUT_INVALID" ~error_message:"The immutable clearing input could not be parsed."
   | Ok model when model.loads = [] || model.bids = [] ->
       trace job "empty_model";
@@ -113,6 +146,9 @@ let clear_job job =
                (match Solver_backend.available_version probe.availability with
                 | None -> trace job "probe_failed"; Job_store.mark_failed job ~error_code:"SOLVER_UNAVAILABLE" ~error_message:"The selected solver did not return a usable terminal capability."
                 | Some version ->
+                    if not (valid_job_id job.id) then
+                      Job_store.mark_failed job ~error_code:"SOLVER_INPUT_INVALID" ~error_message:"The clearing job identifier is invalid."
+                    else
                     let directory = Filename.concat (Filename.get_temp_dir_name ()) ("fca-solver-" ^ job.id) in
                     (try Unix.mkdir directory 0o700 with Unix.Unix_error (Unix.EEXIST, _, _) -> ());
                     let data_file = Filename.concat directory "input.dzn" in
@@ -143,9 +179,15 @@ let clear_job job =
 
 open Lwt.Infix
 
+let integration_timeout_s () =
+  match Option.bind (Sys.getenv_opt "INTEGRATION_HTTP_TIMEOUT_SECONDS") (fun value -> int_of_string_opt (String.trim value)) with
+  | Some seconds when seconds >= 1 && seconds <= 300 -> float_of_int seconds
+  | _ -> 5.
+
 let http_client () =
+  let timeout_s = integration_timeout_s () in
   match
-    Http_client.policy ~total_timeout_s:5. ~attempt_timeout_s:5.
+    Http_client.policy ~total_timeout_s:timeout_s ~attempt_timeout_s:timeout_s
       ~max_attempts:1 ~initial_backoff_s:0.1 ~max_backoff_s:0.1
       ~max_retry_after_s:1. ~max_request_bytes:1_048_576
       ~max_response_bytes:1_048_576
@@ -153,10 +195,41 @@ let http_client () =
   | Error _ -> None
   | Ok policy -> Result.to_option (Http_client.create ~max_concurrency:4 policy)
 
-let env_url name =
+let is_production () =
+  match Sys.getenv_opt "APP_ENV" with
+  | Some value -> String.trim value = "production"
+  | None -> false
+
+let env_non_empty name =
   match Sys.getenv_opt name with
   | Some value when String.trim value <> "" -> Some (String.trim value)
   | _ -> None
+
+let env_enabled name =
+  match Sys.getenv_opt name with
+  | Some value -> String.trim value = "true"
+  | None -> false
+
+let env_url name =
+  match env_non_empty name with
+  | None -> None
+  | Some raw ->
+      let uri = Uri.of_string raw in
+      let scheme_ok =
+        match Uri.scheme uri with
+        | Some "https" -> true
+        | Some "http" -> not (is_production ())
+        | _ -> false
+      in
+      let host_ok =
+        match Uri.host uri with
+        | Some host ->
+            String.trim host <> ""
+            && not (String.exists (fun ch -> Char.code ch <= 0x20 || Char.code ch = 0x7f) host)
+        | None -> false
+      in
+      if scheme_ok && host_ok && Option.is_none (Uri.userinfo uri) then Some raw
+      else None
 
 let append_path base path =
   let rec trim index =
@@ -172,28 +245,41 @@ let string_field name json =
   | _ -> None
 
 let integration_request client (item : Maintenance.integration_outbox) =
-  let target, body, headers =
+  let prepared =
     match item.integration_name with
     | "notification_hub" ->
-        ( Option.map (fun value -> append_path value "/api/events") (env_url "NOTIFICATION_HUB_URL"),
-          `Assoc
-            [ ("event_type", `String item.event_type);
-              ("event_id", `String item.id);
-              ("payload", item.payload) ],
-          Option.to_list (Option.map (fun key -> ("X-API-Key", key)) (Sys.getenv_opt "NOTIFICATION_HUB_API_KEY")) )
+        if not (env_enabled "NOTIFICATION_HUB_ENABLED") then
+          Error "INTEGRATION_DISABLED"
+        else
+          (match (env_url "NOTIFICATION_HUB_URL", env_non_empty "NOTIFICATION_HUB_API_KEY") with
+           | Some base, Some api_key ->
+               Ok
+                 ( append_path base "/api/events",
+                   `Assoc
+                     [ ("event_type", `String item.event_type);
+                       ("event_id", `String item.id);
+                       ("payload", item.payload) ],
+                   [ ("X-API-Key", api_key) ] )
+           | None, _ -> Error "INTEGRATION_TARGET_UNCONFIGURED"
+           | _, None -> Error "INTEGRATION_API_KEY_MISSING")
     | "workflow_engine" ->
-        let workflow_id = string_field "workflow_id" item.payload in
-        ( match (env_url "WORKFLOW_ENGINE_URL", workflow_id) with
-        | Some base, Some id when id <> "" ->
-            ( Some (append_path base ("/api/workflows/" ^ Uri.pct_encode id ^ "/execute")),
-              `Assoc [ ("trigger_data", item.payload) ],
-              Option.to_list (Option.map (fun key -> ("X-API-Key", key)) (Sys.getenv_opt "WORKFLOW_ENGINE_API_KEY")) )
-        | _ -> (None, `Null, []) )
-    | _ -> (None, `Null, [])
+        if not (env_enabled "WORKFLOW_ENGINE_ENABLED") then
+          Error "INTEGRATION_DISABLED"
+        else
+          let workflow_id = string_field "workflow_id" item.payload in
+          (match (env_url "WORKFLOW_ENGINE_URL", env_non_empty "WORKFLOW_ENGINE_API_KEY", workflow_id) with
+           | None, _, _ | _, _, None | _, _, Some "" -> Error "INTEGRATION_TARGET_UNCONFIGURED"
+           | _, None, _ -> Error "INTEGRATION_API_KEY_MISSING"
+           | Some base, Some api_key, Some id ->
+               Ok
+                 ( append_path base ("/api/workflows/" ^ Uri.pct_encode id ^ "/execute"),
+                   `Assoc [ ("trigger_data", item.payload) ],
+                   [ ("X-API-Key", api_key) ] ))
+    | _ -> Error "INTEGRATION_TARGET_UNCONFIGURED"
   in
-  match target with
-  | None -> Lwt.return (Error "INTEGRATION_TARGET_UNCONFIGURED")
-  | Some uri ->
+  match prepared with
+  | Error code -> Lwt.return (Error code)
+  | Ok (uri, body, headers) ->
       (match
          Http_client.request ~meth:`POST ~uri
            ~headers:(("Content-Type", "application/json") :: headers)
@@ -207,14 +293,20 @@ let integration_request client (item : Maintenance.integration_outbox) =
              | Error error -> Error (Errors.Code.to_string (Http_client.error_code error))
              | Ok response when Http_client.status response >= 200 && Http_client.status response < 300 ->
                  Ok (string_field "execution_ref" (Http_client.body response))
+             | Ok response when Http_client.status response >= 300 && Http_client.status response < 400 ->
+                 Error "INTEGRATION_REDIRECT_REJECTED"
              | Ok response -> Error ("INTEGRATION_HTTP_" ^ string_of_int (Http_client.status response))
            else
              Http_client.call client ~decoder:Http_client.bytes request >|= function
              | Error error -> Error (Errors.Code.to_string (Http_client.error_code error))
              | Ok response when Http_client.status response >= 200 && Http_client.status response < 300 -> Ok None
+             | Ok response when Http_client.status response >= 300 && Http_client.status response < 400 ->
+                 Error "INTEGRATION_REDIRECT_REJECTED"
              | Ok response -> Error ("INTEGRATION_HTTP_" ^ string_of_int (Http_client.status response)))
 
 let process_integration () =
+  if (not (env_enabled "NOTIFICATION_HUB_ENABLED")) && (not (env_enabled "WORKFLOW_ENGINE_ENABLED")) then ()
+  else
   match Lwt_main.run (Maintenance.claim_integration_outbox ()) with
   | Error _ | Ok None -> ()
   | Ok (Some item) ->
@@ -236,7 +328,7 @@ let process_integration () =
 let workflow_poll_last_run = ref 0.
 
 let process_workflow_poll () =
-  if Sys.getenv_opt "WORKFLOW_STATUS_POLLING_ENABLED" <> Some "true" then ()
+  if (not (env_enabled "WORKFLOW_ENGINE_ENABLED")) || (not (env_enabled "WORKFLOW_STATUS_POLLING_ENABLED")) then ()
   else
     let now = Unix.gettimeofday () in
     if now -. !workflow_poll_last_run < 300. then ()
@@ -245,10 +337,10 @@ let process_workflow_poll () =
       match Lwt_main.run (Maintenance.claim_workflow_execution ()) with
       | Error _ | Ok None -> ()
       | Ok (Some execution) ->
-          (match http_client (), env_url "WORKFLOW_ENGINE_URL" with
-           | Some client, Some base ->
+          (match http_client (), env_url "WORKFLOW_ENGINE_URL", env_non_empty "WORKFLOW_ENGINE_API_KEY" with
+           | Some client, Some base, Some api_key ->
                let uri = append_path base ("/api/executions/" ^ Uri.pct_encode execution.execution_id) in
-               (match Http_client.request ~meth:`GET ~uri ~headers:(Option.to_list (Option.map (fun key -> ("X-API-Key", key)) (Sys.getenv_opt "WORKFLOW_ENGINE_API_KEY"))) () with
+               (match Http_client.request ~meth:`GET ~uri ~headers:[ ("X-API-Key", api_key) ] () with
                 | Error _ -> ignore (Lwt_main.run (Maintenance.mark_workflow_failed ~tenant_id:execution.tenant_id ~approval_id:execution.approval_id))
                 | Ok request ->
                     (match Lwt_main.run (Http_client.call client ~decoder:Http_client.json request) with
@@ -261,7 +353,7 @@ let process_workflow_poll () =
                           | Some value, _ when List.mem value [ "failed"; "cancelled" ] -> ignore (Lwt_main.run (Maintenance.mark_workflow_failed ~tenant_id:execution.tenant_id ~approval_id:execution.approval_id))
                           | _ -> ())
                      | _ -> ignore (Lwt_main.run (Maintenance.mark_workflow_failed ~tenant_id:execution.tenant_id ~approval_id:execution.approval_id))))
-           | _ -> ())
+           | _ -> ignore (Lwt_main.run (Maintenance.mark_workflow_failed ~tenant_id:execution.tenant_id ~approval_id:execution.approval_id)))
     end
 
 let replay_store () =

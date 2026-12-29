@@ -10,9 +10,46 @@ let error_json ?(status = `Bad_Request) code message =
     (Yojson.Safe.to_string
        (`Assoc [ ("error", `Assoc [ ("code", `String code); ("message", `String message); ("details", `List []) ]) ]))
 
+let max_rate_entries = 4_096
+let max_json_body_bytes = 1_048_576
+let max_webhook_body_bytes = 1_048_576
+
+let max_import_body_bytes () =
+  let mb =
+    match Option.bind (Sys.getenv_opt "MAX_CSV_UPLOAD_MB") (fun v -> int_of_string_opt (String.trim v)) with
+    | Some value when value >= 1 && value <= 50 -> value
+    | _ -> 10
+  in
+  mb * 1_048_576
+
+let path_of_target target =
+  match String.index_opt target '?' with
+  | None -> target
+  | Some index -> String.sub target 0 index
+
+let safe_header_id value =
+  let length = String.length value in
+  length > 0 && length <= 128
+  && String.for_all
+       (function
+         | 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '.' | '_' | ':' | '-' -> true
+         | _ -> false)
+       value
+
+let sanitize_filename_token value =
+  let buffer = Buffer.create (String.length value) in
+  String.iter
+    (function
+      | ('a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '_' | '-') as ch ->
+          Buffer.add_char buffer ch
+      | _ -> ())
+    value;
+  let cleaned = Buffer.contents buffer in
+  if cleaned = "" then "export" else cleaned
+
 let request_id request =
   match Dream.header request "X-Request-ID" with
-  | Some value when String.length value > 0 && String.length value <= 128 -> value
+  | Some value when safe_header_id value -> value
   | _ -> Printf.sprintf "fca-%Ld" (Int64.of_float (Unix.gettimeofday () *. 1_000_000.))
 
 let request_id_middleware next request =
@@ -21,31 +58,45 @@ let request_id_middleware next request =
   next request >|= fun response ->
   Dream.set_header response "X-Request-ID" id;
   Dream.set_header response "X-Trace-ID" id;
-  if String.starts_with ~prefix:"/api/" (Dream.target request) then Dream.set_header response "Cache-Control" "no-store";
+  Dream.set_header response "X-Content-Type-Options" "nosniff";
+  Dream.set_header response "X-Frame-Options" "DENY";
+  Dream.set_header response "Referrer-Policy" "no-referrer";
+  if String.starts_with ~prefix:"/api/" (path_of_target (Dream.target request)) then
+    Dream.set_header response "Cache-Control" "no-store";
   response
 
-let route_rate_limit target method_ =
-  if target = "/api/tenants/register" then 5
-  else if target = "/api/auth/refresh" then 30
-  else if method_ = `GET then 120
-  else if String.ends_with ~suffix:"/bids" target then 100
-  else if String.ends_with ~suffix:"/close-bidding" target then 30
-  else if String.ends_with ~suffix:"/approve" target || String.ends_with ~suffix:"/reject" target then 30
-  else if String.ends_with ~suffix:"/export" target || String.ends_with ~suffix:"/clear" target then 20
-  else 60
+let route_rate_bucket path method_ =
+  if path = "/api/tenants/register" || path = "/api/auth/register" then ("register", 5)
+  else if path = "/api/auth/refresh" then ("refresh", 30)
+  else if method_ = `GET then ("get", 120)
+  else if String.ends_with ~suffix:"/bids" path then ("bids", 100)
+  else if String.ends_with ~suffix:"/close-bidding" path then ("close", 30)
+  else if String.ends_with ~suffix:"/approve" path || String.ends_with ~suffix:"/reject" path then ("approval", 30)
+  else if String.ends_with ~suffix:"/export" path || String.ends_with ~suffix:"/clear" path then ("heavy", 20)
+  else ("write", 60)
+
+let prune_rate_state now =
+  if Hashtbl.length rate_state >= max_rate_entries then
+    let stale = ref [] in
+    Hashtbl.iter (fun key (window, _) -> if window < now then stale := key :: !stale) rate_state;
+    List.iter (Hashtbl.remove rate_state) !stale
 
 let rate_limit_middleware next request =
-  let target = Dream.target request in
-  if not (String.starts_with ~prefix:"/api/" target) then next request
+  let path = path_of_target (Dream.target request) in
+  if not (String.starts_with ~prefix:"/api/" path) then next request
   else
     let now = int_of_float (Unix.gettimeofday () /. 60.) in
-    let key = Dream.client request ^ ":" ^ target in
-    let limit = route_rate_limit target (Dream.method_ request) in
-    let window, count = Option.value ~default:(now, 0) (Hashtbl.find_opt rate_state key) in
-    let count = if window = now then count else 0 in
-    if count >= limit then
+    prune_rate_state now;
+    let bucket, limit = route_rate_bucket path (Dream.method_ request) in
+    let key = Dream.client request ^ ":" ^ bucket in
+    if (not (Hashtbl.mem rate_state key)) && Hashtbl.length rate_state >= max_rate_entries then
       Dream.respond ~status:`Too_Many_Requests ~headers:[ ("Retry-After", "60") ] "{\"error\":{\"code\":\"RATE_LIMITED\",\"message\":\"Rate limit exceeded.\",\"details\":[]}}"
-    else (Hashtbl.replace rate_state key (now, count + 1); next request)
+    else
+      let window, count = Option.value ~default:(now, 0) (Hashtbl.find_opt rate_state key) in
+      let count = if window = now then count else 0 in
+      if count >= limit then
+        Dream.respond ~status:`Too_Many_Requests ~headers:[ ("Retry-After", "60") ] "{\"error\":{\"code\":\"RATE_LIMITED\",\"message\":\"Rate limit exceeded.\",\"details\":[]}}"
+      else (Hashtbl.replace rate_state key (now, count + 1); next request)
 
 let actor request = Dream.field request actor_field
 
@@ -63,7 +114,8 @@ let bearer_token request =
 
 let authenticate next request =
   Metrics.request ();
-  if not (String.starts_with ~prefix:"/api/" (Dream.target request)) || Dream.target request = "/api/auth/register" || Dream.target request = "/api/tenants/register" || Dream.target request = "/api/integrations/webhook-engine/bid-updates" then next request
+  let path = path_of_target (Dream.target request) in
+  if not (String.starts_with ~prefix:"/api/" path) || path = "/api/auth/register" || path = "/api/tenants/register" || path = "/api/integrations/webhook-engine/bid-updates" then next request
   else
     match api_key request with
     | None -> error_json ~status:`Unauthorized "AUTH_REQUIRED" "An API key is required."
@@ -91,9 +143,17 @@ let permission request action scope =
   | Some _ -> Error (error_json ~status:`Forbidden "AUTH_FORBIDDEN" "The actor is not allowed to perform this action.")
   | None -> Error (error_json ~status:`Unauthorized "AUTH_REQUIRED" "Authentication is required.")
 
-let json_body request =
-  Dream.body request >|= fun body ->
-  try Yojson.Safe.from_string body with Yojson.Json_error _ -> `Null
+let content_length_exceeds request limit =
+  match Dream.header request "Content-Length" with
+  | Some value -> (match int_of_string_opt (String.trim value) with Some len -> len > limit | None -> false)
+  | None -> false
+
+let json_body ?(max_bytes = max_json_body_bytes) request =
+  if content_length_exceeds request max_bytes then Lwt.return `Null
+  else
+    Dream.body request >|= fun body ->
+    if String.length body > max_bytes then `Null
+    else try Yojson.Safe.from_string body with Yojson.Json_error _ -> `Null
 
 let string_member name = function
   | `Assoc fields -> (match List.assoc_opt name fields with Some (`String value) -> Some value | _ -> None)
@@ -155,11 +215,11 @@ let render_report ~format ~report_id snapshot =
        | "csv" ->
            (match Report_renderer.render_csv ~viewer:Report_renderer.Operator report with
             | Error _ -> error_json ~status:`Internal_Server_Error "REPORT_RENDER_FAILED" "The report could not be rendered."
-            | Ok body -> Dream.respond ~headers:[ ("Content-Type", "text/csv; charset=utf-8"); ("Content-Disposition", "attachment; filename=\"report-" ^ report_id ^ ".csv\""); ("Cache-Control", "private, max-age=31536000, immutable") ] body)
+            | Ok body -> Dream.respond ~headers:[ ("Content-Type", "text/csv; charset=utf-8"); ("Content-Disposition", "attachment; filename=\"report-" ^ sanitize_filename_token report_id ^ ".csv\""); ("Cache-Control", "private, max-age=31536000, immutable") ] body)
        | "html" ->
            (match Report_renderer.render_html ~viewer:Report_renderer.Operator report with
             | Error _ -> error_json ~status:`Internal_Server_Error "REPORT_RENDER_FAILED" "The report could not be rendered."
-            | Ok body -> Dream.respond ~headers:[ ("Content-Type", "text/html; charset=utf-8"); ("Content-Disposition", "attachment; filename=\"report-" ^ report_id ^ ".html\""); ("Cache-Control", "private, max-age=31536000, immutable") ] body)
+            | Ok body -> Dream.respond ~headers:[ ("Content-Type", "text/html; charset=utf-8"); ("Content-Disposition", "attachment; filename=\"report-" ^ sanitize_filename_token report_id ^ ".html\""); ("Cache-Control", "private, max-age=31536000, immutable") ] body)
        | "pdf" -> error_json ~status:`Not_Implemented "REPORT_FORMAT_UNAVAILABLE" "PDF export is declared but no PDF renderer is installed."
        | _ -> error_json "REPORT_FORMAT_INVALID" "format must be csv, json, html, or pdf.")
 
@@ -226,7 +286,11 @@ let create_import request =
   match permission request Permission_matrix.Manage_auctions Permission_matrix.Tenant with
   | Error response -> response
   | Ok value ->
-      json_body request >>= fun json ->
+      let max_bytes = max_import_body_bytes () in
+      if content_length_exceeds request max_bytes then
+        error_json ~status:`Payload_Too_Large "IMPORT_PAYLOAD_TOO_LARGE" "The import payload exceeds the configured upload limit."
+      else
+      json_body ~max_bytes request >>= fun json ->
       let resource_type = Option.value ~default:"" (string_member "resource_type" json) in
       let source_filename = Option.value ~default:"upload.csv" (string_member "source_filename" json) in
       let source_format = Option.value ~default:"csv" (string_member "source_format" json) in
@@ -555,12 +619,19 @@ let integration_health request =
 
 let idempotency_key request fallback = Option.value ~default:fallback (Dream.header request "Idempotency-Key")
 
+let env_non_empty name =
+  match Sys.getenv_opt name with
+  | Some value when String.trim value <> "" -> Some (String.trim value)
+  | _ -> None
+
 let test_notification_hub request =
   match permission request Permission_matrix.Manage_integration Permission_matrix.Tenant with
   | Error response -> response
   | Ok value ->
       if Sys.getenv_opt "NOTIFICATION_HUB_ENABLED" <> Some "true" then
         Dream.json "{\"adapter\":\"notification_hub\",\"status\":\"disabled\"}"
+      else if Option.is_none (env_non_empty "NOTIFICATION_HUB_URL") || Option.is_none (env_non_empty "NOTIFICATION_HUB_API_KEY") then
+        error_json ~status:`Service_Unavailable "INTEGRATION_NOT_CONFIGURED" "Notification Hub is enabled without required configuration."
       else
         let event_type = Option.value ~default:"freight_auction.integration.test" (Dream.header request "X-Event-Type") in
         Store.enqueue_integration ~tenant_id:value.tenant_id ~integration_name:"notification_hub" ~event_type ~target_url_env_var:"NOTIFICATION_HUB_URL" ~payload:"{}" ~idempotency_key:(idempotency_key request ("notification-test-" ^ value.user_id)) >>= function
@@ -573,6 +644,8 @@ let test_workflow_engine request =
   | Ok value ->
       if Sys.getenv_opt "WORKFLOW_ENGINE_ENABLED" <> Some "true" then
         Dream.json "{\"adapter\":\"workflow_engine\",\"status\":\"disabled\"}"
+      else if Option.is_none (env_non_empty "WORKFLOW_ENGINE_URL") || Option.is_none (env_non_empty "WORKFLOW_ENGINE_API_KEY") then
+        error_json ~status:`Service_Unavailable "INTEGRATION_NOT_CONFIGURED" "Workflow Engine is enabled without required configuration."
       else
         json_body request >>= fun json ->
         (match required_string "workflow_id" json with
@@ -584,10 +657,17 @@ let test_workflow_engine request =
              | Error error -> store_error error)
 
 let webhook_bid_update request =
-  match Sys.getenv_opt "WEBHOOK_ENGINE_RECEIVER_SECRET", Dream.header request "X-Webhook-Signature" with
+  if Sys.getenv_opt "WEBHOOK_ENGINE_ENABLED" <> Some "true" then
+    error_json ~status:`Service_Unavailable "WEBHOOK_DISABLED" "Webhook ingestion is disabled."
+  else if content_length_exceeds request max_webhook_body_bytes then
+    error_json ~status:`Payload_Too_Large "WEBHOOK_PAYLOAD_TOO_LARGE" "The webhook payload exceeds the maximum allowed size."
+  else
+  match env_non_empty "WEBHOOK_ENGINE_RECEIVER_SECRET", Dream.header request "X-Webhook-Signature" with
   | Some secret, Some signature ->
       Dream.body request >>= fun body ->
-      if String.length body > 1_048_576 || not (Integration_protocol.verify_webhook ~secret ~body ~signature) then
+      if String.length body > max_webhook_body_bytes then
+        error_json ~status:`Payload_Too_Large "WEBHOOK_PAYLOAD_TOO_LARGE" "The webhook payload exceeds the maximum allowed size."
+      else if not (Integration_protocol.verify_webhook ~secret ~body ~signature) then
         error_json ~status:`Unauthorized "WEBHOOK_SIGNATURE_INVALID" "The webhook signature is invalid."
       else
         (try

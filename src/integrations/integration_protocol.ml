@@ -19,4 +19,5 @@ let secure_equal left right =
     !difference = 0
 
 let verify_webhook ~secret ~body ~signature =
-  secure_equal (webhook_signature ~secret ~body) signature
+  secret <> "" && signature <> ""
+  && secure_equal (webhook_signature ~secret ~body) signature
