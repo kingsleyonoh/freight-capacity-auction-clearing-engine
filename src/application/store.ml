@@ -66,7 +66,8 @@ let health () =
 
 let authenticate ~api_key =
   let open Lwt.Syntax in
-  if api_key = "" || String.length api_key > 256 then Lwt.return (Error (Invalid "API_KEY_INVALID"))
+  let has_control = String.exists (fun ch -> Char.code ch < 0x20 || Char.code ch = 0x7f) api_key in
+  if api_key = "" || String.length api_key > 256 || has_control then Lwt.return (Error (Invalid "API_KEY_INVALID"))
   else
     let* result = with_find auth_request api_key in
     Lwt.return (match result with Ok (user_id, tenant_id, role, carrier, true) -> Ok { user_id; tenant_id; role; carrier_id = if carrier = "" then None else Some carrier } | Ok _ -> Error Not_found | Error error -> Error error)
@@ -116,13 +117,32 @@ let seed_demo () =
            let* policy = with_exec policy_request tenant_id in
            Lwt.return (match (user, carrier, lane, policy) with Ok (), Ok (), Ok (), Ok () -> Ok (tenant_id, "fca_demo_key_2026") | Error error, _, _, _ | _, Error error, _, _ | _, _, Error error, _ | _, _, _, Error error -> Error error))
 
+let generate_api_key () =
+  try
+    let fd = Unix.openfile "/dev/urandom" [ Unix.O_RDONLY ] 0 in
+    let bytes = Bytes.create 32 in
+    let rec fill offset =
+      if offset >= 32 then ()
+      else
+        let read = Unix.read fd bytes offset (32 - offset) in
+        if read <= 0 then failwith "short read from /dev/urandom";
+        fill (offset + read)
+    in
+    Fun.protect
+      ~finally:(fun () -> try Unix.close fd with _ -> ())
+      (fun () ->
+        fill 0;
+        let raw_hex = Buffer.create 64 in
+        Bytes.iter (fun ch -> Buffer.add_string raw_hex (Printf.sprintf "%02x" (Char.code ch))) bytes;
+        Ok ("fca_" ^ Buffer.contents raw_hex))
+  with _ -> Error Unavailable
+
 let register ~tenant_name ~email ~name =
   if tenant_name = "" || email = "" || name = "" then Lwt.return (Error (Invalid "REGISTRATION_INPUT_INVALID"))
   else
-    let key =
-      let seed = Printf.sprintf "%f:%d:%s" (Unix.gettimeofday ()) (Random.bits ()) email in
-      "fca_" ^ (Digestif.SHA256.digest_string seed |> Digestif.SHA256.to_hex)
-    in
+    match generate_api_key () with
+    | Error error -> Lwt.return (Error error)
+    | Ok key ->
     let request =
       let open Caqti_request.Infix in
       (Caqti_type.(t7 string string string string string string string) ->! Caqti_type.string)

@@ -14,7 +14,22 @@ let rank_relaxations ~reasons =
   |> List.filter (fun (reason, _, _) -> List.mem reason reasons || List.mem "NO_FEASIBLE_ASSIGNMENT" reasons)
   |> List.mapi (fun index (_, constraint_name, expected_tradeoff) -> { rank = index + 1; constraint_name; proposal = constraint_name; expected_tradeoff })
 
-let bids_for_load (bids : Model_builder.bid list) load_id = List.filter (fun bid -> bid.Model_builder.load_id = load_id) bids
+let max_loads = 5_000
+let max_bids = 50_000
+
+let index_bids_by_load (bids : Model_builder.bid list) =
+  let table : (string, Model_builder.bid list) Hashtbl.t =
+    Hashtbl.create (min 256 (max 16 (List.length bids)))
+  in
+  List.iter
+    (fun (bid : Model_builder.bid) ->
+      let existing = Option.value ~default:[] (Hashtbl.find_opt table bid.load_id) in
+      Hashtbl.replace table bid.load_id (bid :: existing))
+    bids;
+  table
+
+let bids_for_load table load_id =
+  Option.value ~default:[] (Hashtbl.find_opt table load_id)
 
 let carrier_units carrier counts = Option.value ~default:0 (List.assoc_opt carrier counts)
 
@@ -25,23 +40,40 @@ let increment_carrier carrier units counts =
 let clear (model : Model_builder.t) ~evidence =
   match evidence with
   | None -> Infeasible { unassigned_loads = List.map (fun (load : Model_builder.load) -> load.Model_builder.id) model.loads; reasons = [ "SOLVER_EVIDENCE_REQUIRED" ]; relaxations = [] }
+  | Some _ when List.length model.loads > max_loads || List.length model.bids > max_bids ->
+      Infeasible { unassigned_loads = List.map (fun (load : Model_builder.load) -> load.Model_builder.id) model.loads; reasons = [ "MODEL_SIZE_LIMIT_EXCEEDED" ]; relaxations = [] }
   | Some evidence ->
+      let bid_index = index_bids_by_load model.bids in
       let max_carrier_units = max 1 ((List.length model.loads * model.policy.max_carrier_share_milli + 999) / 1_000) in
-      let awards, rejections, unassigned, _carrier_counts =
+      let awards, rejections_rev, unassigned, _carrier_counts =
         List.fold_left
-          (fun (awards, rejections, unassigned, carrier_counts) (load : Model_builder.load) ->
-            let candidates = bids_for_load model.bids load.Model_builder.id |> List.sort Scoring.compare_bid in
+          (fun (awards, rejections_rev, unassigned, carrier_counts) (load : Model_builder.load) ->
+            let candidates = bids_for_load bid_index load.Model_builder.id |> List.sort Scoring.compare_bid in
             let eligible (bid : Model_builder.bid) =
               bid.amount_cents >= load.Model_builder.reserve_cents
               && bid.service_score_milli >= (1_000 - model.policy.max_service_risk_milli)
               && carrier_units bid.carrier_id carrier_counts + bid.capacity_units <= max_carrier_units
             in
+            let rejection_reason fallback (bid : Model_builder.bid) =
+              if bid.amount_cents < load.Model_builder.reserve_cents then "BELOW_RESERVE"
+              else if bid.service_score_milli < (1_000 - model.policy.max_service_risk_milli) then "SERVICE_RISK"
+              else if carrier_units bid.carrier_id carrier_counts + bid.capacity_units > max_carrier_units then "CARRIER_SHARE"
+              else fallback
+            in
             match List.find_opt eligible candidates with
             | Some bid ->
+                let rejected =
+                  candidates
+                  |> List.filter (fun (other : Model_builder.bid) -> other.id <> bid.id)
+                  |> List.map (fun (other : Model_builder.bid) -> { bid_id = other.id; reason = rejection_reason "NOT_SELECTED" other })
+                in
                 ({ load_id = load.id; bid_id = bid.id; carrier_id = bid.carrier_id; amount_cents = bid.amount_cents; total_score = Scoring.total_score ~amount_cents:bid.amount_cents ~service_score_milli:bid.service_score_milli } :: awards,
-                 rejections @ List.map (fun (other : Model_builder.bid) -> { bid_id = other.id; reason = if other.amount_cents < load.Model_builder.reserve_cents then "BELOW_RESERVE" else if other.service_score_milli < (1_000 - model.policy.max_service_risk_milli) then "SERVICE_RISK" else if carrier_units other.carrier_id carrier_counts + other.capacity_units > max_carrier_units then "CARRIER_SHARE" else "NOT_SELECTED" }) (List.filter (fun (other : Model_builder.bid) -> other.id <> bid.id) candidates), unassigned, increment_carrier bid.carrier_id bid.capacity_units carrier_counts)
+                 List.rev_append rejected rejections_rev, unassigned, increment_carrier bid.carrier_id bid.capacity_units carrier_counts)
             | None ->
-                (awards, rejections @ List.map (fun (bid : Model_builder.bid) -> { bid_id = bid.id; reason = if bid.amount_cents < load.Model_builder.reserve_cents then "BELOW_RESERVE" else if bid.service_score_milli < (1_000 - model.policy.max_service_risk_milli) then "SERVICE_RISK" else if carrier_units bid.carrier_id carrier_counts + bid.capacity_units > max_carrier_units then "CARRIER_SHARE" else "NO_FEASIBLE_ASSIGNMENT" }) candidates, load.Model_builder.id :: unassigned, carrier_counts))
+                let rejected =
+                  List.map (fun (bid : Model_builder.bid) -> { bid_id = bid.id; reason = rejection_reason "NO_FEASIBLE_ASSIGNMENT" bid }) candidates
+                in
+                (awards, List.rev_append rejected rejections_rev, load.Model_builder.id :: unassigned, carrier_counts))
           ([], [], [], []) model.loads
       in
       if unassigned <> [] then
@@ -49,4 +81,5 @@ let clear (model : Model_builder.t) ~evidence =
         Infeasible { unassigned_loads = List.rev unassigned; reasons; relaxations = rank_relaxations ~reasons }
       else
         let awards = List.rev awards in
+        let rejections = List.rev rejections_rev in
         Feasible { awards; rejections; objective = List.fold_left (fun total award -> total + award.total_score) 0 awards; evidence }

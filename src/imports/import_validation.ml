@@ -136,6 +136,17 @@ let numeric_error field json =
   | Some value when Float.is_finite value && value >= 0. -> None
   | _ -> Some (error_json ~row_number:0 ~code:"INVALID_NUMBER" ~message:(field ^ " must be a non-negative number") ~field_name:field ())
 
+let max_import_bytes = 50 * 1024 * 1024
+let max_import_rows = 50_000
+
+let limit_exceeded message =
+  let error =
+    error_json ~row_number:0 ~code:"IMPORT_LIMIT_EXCEEDED" ~message
+      ~severity:"fatal" ~quarantine_reason:"limit_exceeded" ()
+  in
+  { rows = []; errors = [ error ]; row_count = 0; valid_row_count = 0;
+    invalid_row_count = 0; status = "quarantined" }
+
 let validate_row ~resource_type ~context ~row_number raw_payload seen =
   let normalized_payload = normalize_payload resource_type raw_payload in
   let missing = missing_fields resource_type normalized_payload in
@@ -145,8 +156,8 @@ let validate_row ~resource_type ~context ~row_number raw_payload seen =
     | "loads" -> Option.map (fun name -> value_or_empty name normalized_payload) (first_present [ "external_ref" ] normalized_payload)
     | _ -> None
   in
-  let duplicate = match duplicate_key with Some key when contains key !seen -> true | _ -> false in
-  Option.iter (fun key -> seen := key :: !seen) duplicate_key;
+  let duplicate = match duplicate_key with Some key when Hashtbl.mem seen key -> true | _ -> false in
+  Option.iter (fun key -> Hashtbl.replace seen key ()) duplicate_key;
   let semantic_error =
     match resource_type with
     | "bids" -> numeric_error "bid_amount" normalized_payload
@@ -186,14 +197,17 @@ let validate_row ~resource_type ~context ~row_number raw_payload seen =
     | None, None -> wrapper ~row_number ~raw_payload ~normalized_payload ~status:"valid" None, []
 
 let result_of_rows ~resource_type ~context rows =
-  let seen = ref [] in
-  let wrapped, errors =
-    List.mapi (fun index row -> validate_row ~resource_type ~context ~row_number:(index + 1) row seen) rows
-    |> List.split
-  in
-  let invalid = List.length (List.filter (fun row -> List.mem (value_or_empty "status" row) [ "invalid"; "quarantined" ]) wrapped) in
-  let valid = List.length wrapped - invalid in
-  { rows = wrapped; errors = List.concat errors; row_count = List.length wrapped; valid_row_count = valid; invalid_row_count = invalid; status = if invalid > 0 then "quarantined" else "validated" }
+  if List.length rows > max_import_rows then
+    limit_exceeded (Printf.sprintf "Import exceeds maximum allowed row count (%d)." max_import_rows)
+  else
+    let seen = Hashtbl.create (min 1024 (max 16 (List.length rows))) in
+    let wrapped, errors =
+      List.mapi (fun index row -> validate_row ~resource_type ~context ~row_number:(index + 1) row seen) rows
+      |> List.split
+    in
+    let invalid = List.length (List.filter (fun row -> List.mem (value_or_empty "status" row) [ "invalid"; "quarantined" ]) wrapped) in
+    let valid = List.length wrapped - invalid in
+    { rows = wrapped; errors = List.concat errors; row_count = List.length wrapped; valid_row_count = valid; invalid_row_count = invalid; status = if invalid > 0 then "quarantined" else "validated" }
 
 let schema_result ~resource_type headers =
   let normalized = List.map normalize_header headers in
@@ -218,10 +232,17 @@ let rows_from_csv csv =
              `Assoc (List.mapi (fun index name -> (name, `String (Option.value ~default:"" (List.nth_opt values index)))) headers))
 
 let validate_csv ~resource_type ~context csv =
-  match String.split_on_char '\n' csv |> List.map String.trim |> List.filter (fun value -> value <> "") with
-  | [] -> { rows = []; errors = []; row_count = 0; valid_row_count = 0; invalid_row_count = 0; status = "validated" }
-  | header :: _ ->
-      let headers = csv_fields header in
-      (match schema_result ~resource_type headers with Some result -> result | None -> result_of_rows ~resource_type ~context (rows_from_csv csv))
+  if String.length csv > max_import_bytes then
+    limit_exceeded (Printf.sprintf "CSV payload exceeds maximum allowed size (%d bytes)." max_import_bytes)
+  else
+    match String.split_on_char '\n' csv |> List.map String.trim |> List.filter (fun value -> value <> "") with
+    | [] -> { rows = []; errors = []; row_count = 0; valid_row_count = 0; invalid_row_count = 0; status = "validated" }
+    | header :: lines ->
+        let headers = csv_fields header in
+        (match schema_result ~resource_type headers with
+         | Some result -> result
+         | None when List.length lines > max_import_rows ->
+             limit_exceeded (Printf.sprintf "Import exceeds maximum allowed row count (%d)." max_import_rows)
+         | None -> result_of_rows ~resource_type ~context (rows_from_csv csv))
 
 let validate_json_rows ~resource_type ~context rows = result_of_rows ~resource_type ~context rows

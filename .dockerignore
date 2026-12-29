@@ -18,9 +18,14 @@ AGENTS.md
 # Secrets and local configuration
 .env
 .env.*
+.env*
+**/.env*
 !.env.example
+**/credentials.json
 *.pem
+**/*.pem
 *.key
+**/*.key
 
 # OCaml / opam / Dune build products
 _build

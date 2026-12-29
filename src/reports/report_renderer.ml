@@ -18,8 +18,28 @@ let escape_html value =
     value;
   Buffer.contents buffer
 
+let is_formula_trigger = function
+  | '=' | '+' | '-' | '@' -> true
+  | _ -> false
+
 let csv_cell value =
-  let escaped = String.concat "\"\"" (String.split_on_char '"' value) in
+  let length = String.length value in
+  let rec first_non_ws index =
+    if index >= length then None
+    else if Char.code value.[index] <= 0x20 then first_non_ws (index + 1)
+    else Some value.[index]
+  in
+  let needs_prefix =
+    length > 0
+    && ((match value.[0] with
+         | '=' | '+' | '-' | '@' | '\t' | '\r' | '\n' -> true
+         | _ -> false)
+        || match first_non_ws 0 with
+           | Some ch -> is_formula_trigger ch
+           | None -> false)
+  in
+  let neutralized = if needs_prefix then "'" ^ value else value in
+  let escaped = String.concat "\"\"" (String.split_on_char '"' neutralized) in
   "\"" ^ escaped ^ "\""
 
 let render_json ~viewer report =

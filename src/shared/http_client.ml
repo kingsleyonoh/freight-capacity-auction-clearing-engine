@@ -114,10 +114,15 @@ let valid_header_name value =
          | _ -> false)
        value
 
+let has_control_or_ws value =
+  String.exists (fun ch -> Char.code ch <= 0x20 || Char.code ch = 0x7f) value
+
+let has_ctl_cr_lf_nul value =
+  String.exists (function '\r' | '\n' | '\000' -> true | _ -> false) value
+
 let valid_header (name, value) =
   valid_header_name name
-  && (not (String.contains value '\r'))
-  && (not (String.contains value '\n'))
+  && (not (has_ctl_cr_lf_nul value))
   && String.lowercase_ascii name <> "idempotency-key"
 
 let valid_idempotency value =
@@ -138,8 +143,22 @@ let option_for_all predicate = function
   | None -> true
 
 let valid_uri uri =
+  let decoded_path = Uri.pct_decode (Uri.path uri) in
   (match Uri.scheme uri with Some "http" | Some "https" -> true | _ -> false)
-  && option_exists (fun host -> String.trim host <> "") (Uri.host uri)
+  && option_exists
+       (fun host ->
+         let decoded = Uri.pct_decode host in
+         String.trim decoded <> ""
+         && (not (has_control_or_ws host))
+         && not (has_control_or_ws decoded))
+       (Uri.host uri)
+  && (not (has_ctl_cr_lf_nul (Uri.path uri)))
+  && (not (has_ctl_cr_lf_nul decoded_path))
+  && option_for_all
+       (fun query ->
+         (not (has_ctl_cr_lf_nul query))
+         && not (has_ctl_cr_lf_nul (Uri.pct_decode query)))
+       (Uri.verbatim_query uri)
   && Option.is_none (Uri.userinfo uri)
   && option_for_all (fun port -> port >= 1 && port <= 65_535) (Uri.port uri)
 
