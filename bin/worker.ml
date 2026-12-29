@@ -228,7 +228,12 @@ let env_url name =
             && not (String.exists (fun ch -> Char.code ch <= 0x20 || Char.code ch = 0x7f) host)
         | None -> false
       in
-      if scheme_ok && host_ok && Option.is_none (Uri.userinfo uri) then Some raw
+      let no_query_or_fragment =
+        Option.is_none (Uri.verbatim_query uri)
+        && Option.is_none (Uri.fragment uri)
+        && not (String.exists (function '?' | '#' -> true | _ -> false) raw)
+      in
+      if scheme_ok && host_ok && Option.is_none (Uri.userinfo uri) && no_query_or_fragment then Some raw
       else None
 
 let append_path base path =
@@ -289,12 +294,15 @@ let integration_request client (item : Maintenance.integration_outbox) =
        | Error error -> Lwt.return (Error (Errors.Code.to_string (Http_client.error_code error)))
        | Ok request ->
            if item.integration_name = "workflow_engine" then
-             Http_client.call client ~decoder:Http_client.json request >|= function
+             Http_client.call client ~decoder:Http_client.bytes request >|= function
              | Error error -> Error (Errors.Code.to_string (Http_client.error_code error))
-             | Ok response when Http_client.status response >= 200 && Http_client.status response < 300 ->
-                 Ok (string_field "execution_ref" (Http_client.body response))
              | Ok response when Http_client.status response >= 300 && Http_client.status response < 400 ->
                  Error "INTEGRATION_REDIRECT_REJECTED"
+             | Ok response when Http_client.status response >= 200 && Http_client.status response < 300 ->
+                 (try
+                    let json = Yojson.Safe.from_string (Bytes.to_string (Http_client.body response)) in
+                    Ok (string_field "execution_ref" json)
+                  with Yojson.Json_error _ -> Error "HTTP_DECODE_FAILED")
              | Ok response -> Error ("INTEGRATION_HTTP_" ^ string_of_int (Http_client.status response))
            else
              Http_client.call client ~decoder:Http_client.bytes request >|= function

@@ -154,6 +154,11 @@ let valid_uri uri =
        (Uri.host uri)
   && (not (has_ctl_cr_lf_nul (Uri.path uri)))
   && (not (has_ctl_cr_lf_nul decoded_path))
+  && option_for_all
+       (fun query ->
+         (not (has_ctl_cr_lf_nul query))
+         && not (has_ctl_cr_lf_nul (Uri.pct_decode query)))
+       (Uri.verbatim_query uri)
   && Option.is_none (Uri.userinfo uri)
   && option_for_all (fun port -> port >= 1 && port <= 65_535) (Uri.port uri)
 

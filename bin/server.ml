@@ -22,10 +22,7 @@ let max_import_body_bytes () =
   in
   mb * 1_048_576
 
-let path_of_target target =
-  match String.index_opt target '?' with
-  | None -> target
-  | Some index -> String.sub target 0 index
+let path_of_target = Server_http_guard.path_of_target
 
 let safe_header_id value =
   let length = String.length value in
@@ -75,11 +72,21 @@ let route_rate_bucket path method_ =
   else if String.ends_with ~suffix:"/export" path || String.ends_with ~suffix:"/clear" path then ("heavy", 20)
   else ("write", 60)
 
+let last_pruned_window = ref min_int
+
 let prune_rate_state now =
-  if Hashtbl.length rate_state >= max_rate_entries then
+  if
+    Server_http_guard.should_prune_rate_state
+      ~last_pruned_window:!last_pruned_window
+      ~now
+      ~entry_count:(Hashtbl.length rate_state)
+      ~max_entries:max_rate_entries
+  then begin
+    last_pruned_window := now;
     let stale = ref [] in
     Hashtbl.iter (fun key (window, _) -> if window < now then stale := key :: !stale) rate_state;
     List.iter (Hashtbl.remove rate_state) !stale
+  end
 
 let rate_limit_middleware next request =
   let path = path_of_target (Dream.target request) in
@@ -88,7 +95,7 @@ let rate_limit_middleware next request =
     let now = int_of_float (Unix.gettimeofday () /. 60.) in
     prune_rate_state now;
     let bucket, limit = route_rate_bucket path (Dream.method_ request) in
-    let key = Dream.client request ^ ":" ^ bucket in
+    let key = Server_http_guard.client_ip (Dream.client request) ^ ":" ^ bucket in
     if (not (Hashtbl.mem rate_state key)) && Hashtbl.length rate_state >= max_rate_entries then
       Dream.respond ~status:`Too_Many_Requests ~headers:[ ("Retry-After", "60") ] "{\"error\":{\"code\":\"RATE_LIMITED\",\"message\":\"Rate limit exceeded.\",\"details\":[]}}"
     else
@@ -117,19 +124,29 @@ let authenticate next request =
   let path = path_of_target (Dream.target request) in
   if not (String.starts_with ~prefix:"/api/" path) || path = "/api/auth/register" || path = "/api/tenants/register" || path = "/api/integrations/webhook-engine/bid-updates" then next request
   else
+    let x_api_key = Dream.header request "X-API-Key" in
+    let bearer = bearer_token request in
+    let try_bearer_jwt () =
+      match (bearer, Sys.getenv_opt "SECRET_KEY_BASE") with
+      | Some token, Some secret ->
+          (match Jwt_session.verify ~secret ~token with
+           | Ok claims when claims.tenant_id <> "" && claims.user_id <> "" ->
+               Dream.set_field request actor_field { Store.user_id = claims.user_id; tenant_id = claims.tenant_id; role = claims.role; carrier_id = None };
+               next request
+           | _ -> error_json ~status:`Unauthorized "AUTH_INVALID" "The bearer token is invalid.")
+      | _ -> error_json ~status:`Unauthorized "AUTH_INVALID" "The API key is invalid."
+    in
     match api_key request with
     | None -> error_json ~status:`Unauthorized "AUTH_REQUIRED" "An API key is required."
     | Some key ->
         Store.authenticate ~api_key:key >>= function
-        | Error Store.Not_found ->
-            (match (bearer_token request, Sys.getenv_opt "SECRET_KEY_BASE") with
-             | Some token, Some secret ->
-                 (match Jwt_session.verify ~secret ~token with
-                  | Ok claims when claims.tenant_id <> "" && claims.user_id <> "" ->
-                      Dream.set_field request actor_field { Store.user_id = claims.user_id; tenant_id = claims.tenant_id; role = claims.role; carrier_id = None };
-                      next request
-                  | _ -> error_json ~status:`Unauthorized "AUTH_INVALID" "The bearer token is invalid.")
-             | _ -> error_json ~status:`Unauthorized "AUTH_INVALID" "The API key is invalid.")
+        | Error Store.Not_found -> try_bearer_jwt ()
+        | Error (Store.Invalid code)
+          when Server_http_guard.should_fallback_to_jwt
+                 ~has_x_api_key:(Option.is_some x_api_key)
+                 ~has_bearer:(Option.is_some bearer)
+                 ~invalid_code:code ->
+            try_bearer_jwt ()
         | Error (Store.Invalid code) -> error_json ~status:`Unauthorized code "The API key is invalid."
         | Error Store.Unavailable -> error_json ~status:`Service_Unavailable "AUTH_UNAVAILABLE" "Authentication is temporarily unavailable."
         | Error Store.Conflict -> error_json ~status:`Unauthorized "AUTH_INVALID" "The API key is invalid."

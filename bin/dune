@@ -19,10 +19,16 @@
  (modules replay_bench)
  (libraries fca_process_runner fca_replays lwt.unix yojson unix))
 
+(library
+ (name server_http_guard)
+ (wrapped false)
+ (modules server_http_guard)
+ (libraries dream))
+
 (executable
  (name server)
  (modules server)
- (libraries dream fca_config fca_shared fca_auth fca_application fca_clearing fca_imports fca_reports fca_ui fca_integrations lwt.unix yojson uri))
+ (libraries dream server_http_guard fca_config fca_shared fca_auth fca_application fca_clearing fca_imports fca_reports fca_ui fca_integrations lwt.unix yojson uri))
 
 (executable
  (name setup)

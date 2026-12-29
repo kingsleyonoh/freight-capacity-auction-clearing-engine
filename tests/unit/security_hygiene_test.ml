@@ -94,6 +94,9 @@ let test_http_client_uri_and_header_guards () =
       ("userinfo", Uri.of_string "http://user:pass@example.com/path");
       ("raw CRLF path", Uri.make ~scheme:"http" ~host:"example.com" ~path:"/path\r\ninjected" ());
       ("encoded CRLF path", Uri.of_string "http://example.com/path%0d%0ainjected");
+      ("raw CRLF query", Uri.make ~scheme:"http" ~host:"example.com" ~path:"/path" ~query:[ ("a", [ "1\r\n2" ]) ] ());
+      ("encoded CRLF query", Uri.of_string "http://example.com/path?a=1%0d%0a2");
+      ("encoded NUL query", Uri.of_string "http://example.com/path?a=1%002");
       ("ftp scheme", Uri.of_string "ftp://example.com/path");
     ]
   in
@@ -181,6 +184,8 @@ let test_csv_formula_injection_neutralized () =
         [
           ("=CMD|' /C calc'!A0", "+carrier-1", 100);
           ("-load-2", "@carrier-2", 200);
+          (" =CMD|' /C calc'!A0", "  +1+1", 250);
+          ("\n=1+1", "\t-2", 275);
           ("normal-load", "normal-carrier", 300);
         ];
       generated_at = "2026-12-29T00:00:00Z";
@@ -191,6 +196,10 @@ let test_csv_formula_injection_neutralized () =
   Alcotest.(check bool) "leading + neutralized" true (contains ~needle:"\"'+carrier-1\"" csv);
   Alcotest.(check bool) "leading - neutralized" true (contains ~needle:"\"'-load-2\"" csv);
   Alcotest.(check bool) "leading @ neutralized" true (contains ~needle:"\"'@carrier-2\"" csv);
+  Alcotest.(check bool) "leading space then = neutralized" true (contains ~needle:"\"' =CMD|' /C calc'!A0\"" csv);
+  Alcotest.(check bool) "leading spaces then + neutralized" true (contains ~needle:"\"'  +1+1\"" csv);
+  Alcotest.(check bool) "leading newline then = neutralized" true (contains ~needle:"\"'\n=1+1\"" csv);
+  Alcotest.(check bool) "leading tab neutralized" true (contains ~needle:"\"'\t-2\"" csv);
   Alcotest.(check bool) "normal cell untouched" true (contains ~needle:"\"normal-load\",\"normal-carrier\",300" csv)
 
 let test_console_page_xss_escaping () =
@@ -224,17 +233,70 @@ let test_import_validation_bounds () =
   in
   Alcotest.(check bool) "limit exceeded error emitted" true has_limit_code
 
+let test_server_http_guard_path_and_rate () =
+  Alcotest.(check string) "double slash normalized"
+    "/api/tenants/register"
+    (Server_http_guard.path_of_target "//api/tenants/register");
+  Alcotest.(check string) "percent-encoded api segment normalized"
+    "/api/tenants/register"
+    (Server_http_guard.path_of_target "/%61pi/tenants/register");
+  Alcotest.(check string) "percent-encoded clear segment normalized"
+    "/api/auctions/1/clear"
+    (Server_http_guard.path_of_target "/api/auctions/1/%63lear");
+  Alcotest.(check string) "query string stripped"
+    "/api/tenants/register"
+    (Server_http_guard.path_of_target "/api/tenants/register?foo=bar");
+  Alcotest.(check string) "ipv4 port stripped"
+    "127.0.0.1"
+    (Server_http_guard.client_ip "127.0.0.1:54321");
+  Alcotest.(check string) "bracketed ipv6 port stripped"
+    "::1"
+    (Server_http_guard.client_ip "[::1]:54321");
+  Alcotest.(check string) "bracketed full ipv6 port stripped"
+    "2001:db8::1"
+    (Server_http_guard.client_ip "[2001:db8::1]:8080");
+  Alcotest.(check string) "bare ipv6 preserved"
+    "::1"
+    (Server_http_guard.client_ip "::1");
+  Alcotest.(check string) "bare ipv4 preserved"
+    "10.0.0.5"
+    (Server_http_guard.client_ip "10.0.0.5");
+  Alcotest.(check bool) "prune triggers on new window at cap" true
+    (Server_http_guard.should_prune_rate_state ~last_pruned_window:100 ~now:101 ~entry_count:4_096 ~max_entries:4_096);
+  Alcotest.(check bool) "prune throttled within same window" false
+    (Server_http_guard.should_prune_rate_state ~last_pruned_window:101 ~now:101 ~entry_count:4_096 ~max_entries:4_096);
+  Alcotest.(check bool) "prune skipped below cap" false
+    (Server_http_guard.should_prune_rate_state ~last_pruned_window:100 ~now:101 ~entry_count:100 ~max_entries:4_096)
+
+let test_bearer_long_jwt_fallthrough () =
+  let secret = "jwt-test-secret-must-be-strong-enough" in
+  let long_user_id = String.make 120 'u' in
+  let token =
+    Jwt_session.issue ~secret ~tenant_id:"tenant-1" ~user_id:long_user_id
+      ~role:"tenant_admin" ~ttl_seconds:60
+  in
+  Alcotest.(check bool) "issued JWT exceeds 256-byte api key cap" true
+    (String.length token > 256);
+  Alcotest.(check bool) "bearer-only API_KEY_INVALID falls through to JWT" true
+    (Server_http_guard.should_fallback_to_jwt ~has_x_api_key:false ~has_bearer:true ~invalid_code:"API_KEY_INVALID");
+  Alcotest.(check bool) "X-API-Key header rejects immediately" false
+    (Server_http_guard.should_fallback_to_jwt ~has_x_api_key:true ~has_bearer:true ~invalid_code:"API_KEY_INVALID");
+  Alcotest.(check bool) "other invalid code does not fall through" false
+    (Server_http_guard.should_fallback_to_jwt ~has_x_api_key:false ~has_bearer:true ~invalid_code:"OTHER_ERROR");
+  Alcotest.(check bool) "long JWT verifies cleanly" true
+    (Result.is_ok (Jwt_session.verify ~secret ~token))
+
 let test_ignore_files_hardened () =
   let root = project_root () in
   List.iter
-    (fun filename ->
+    (fun (filename, extra_patterns) ->
       let content = read_file (Filename.concat root filename) in
       List.iter
         (fun pattern ->
           Alcotest.(check bool) (filename ^ " contains " ^ pattern) true
             (contains ~needle:pattern content))
-        [ ".env*"; "!.env.example"; "**/credentials.json"; "**/*.key"; "**/*.pem" ])
-    [ ".gitignore"; ".dockerignore" ]
+        ([ ".env*"; "!.env.example"; "**/credentials.json"; "**/*.key"; "**/*.pem" ] @ extra_patterns))
+    [ (".gitignore", []); (".dockerignore", [ "**/.env*" ]) ]
 
 let () =
   Alcotest.run "10WH security and hygiene"
@@ -257,6 +319,10 @@ let () =
             test_console_page_xss_escaping;
           Alcotest.test_case "import validation row bounds" `Quick
             test_import_validation_bounds;
+          Alcotest.test_case "server path canonicalization, client ip, and prune throttle" `Quick
+            test_server_http_guard_path_and_rate;
+          Alcotest.test_case "bearer long JWT fallthrough" `Quick
+            test_bearer_long_jwt_fallthrough;
           Alcotest.test_case "gitignore and dockerignore hardened" `Quick
             test_ignore_files_hardened;
         ] );

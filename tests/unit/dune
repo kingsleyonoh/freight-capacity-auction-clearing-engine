@@ -244,4 +244,4 @@
  (name security_hygiene_test)
  (modules security_hygiene_test)
  (deps ../../.gitignore ../../.dockerignore)
- (libraries alcotest fca_auth fca_clearing fca_imports fca_integrations fca_process_runner fca_reports fca_shared fca_solver fca_ui digestif lwt.unix uri yojson))
+ (libraries alcotest server_http_guard fca_auth fca_clearing fca_imports fca_integrations fca_process_runner fca_reports fca_shared fca_solver fca_ui digestif lwt.unix uri yojson))
